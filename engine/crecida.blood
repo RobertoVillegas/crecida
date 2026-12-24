@@ -22,8 +22,6 @@ pub struct Params {
     nx: u64
     ny: u64
     dx: f32
-    /// Rugosidad de Manning (s/m^(1/3)).
-    manning: f32
     /// Lluvia (m/s).
     rain: f32
     /// Tiempo a simular (s).
@@ -82,11 +80,11 @@ pub fn deepest(h: [f32], n: u64) -> f32 {
     top.reduce_max()
 }
 
-fn faces(z: [f32], h: [f32], mut qx: [f32], mut qy: [f32], p: Params, dt: f32) {
+/// `rough` trae el cuadrado de la rugosidad de Manning de cada celda; cada cara usa el promedio.
+fn faces(z: [f32], h: [f32], rough: [f32], mut qx: [f32], mut qy: [f32], p: Params, dt: f32) {
     let n = p.nx * p.ny
-    let (z, h) = (z[..n + PAD], h[..n + PAD])
     let slope_k = splat(G * dt / p.dx)
-    let friction_k = splat(G * dt * p.manning * p.manning)
+    let friction_k = splat(G * dt * 0.5)
     let dry = splat(DRY)
     let zero = splat(0.0)
     let c: u64 = 0
@@ -96,14 +94,14 @@ fn faces(z: [f32], h: [f32], mut qx: [f32], mut qy: [f32], p: Params, dt: f32) {
         let hx = at(h, c + 1)
         // Dos celdas secas no mueven agua: se ahorra la cuenta cara en la mayor parte del mapa.
         if (ha.max(hx) > dry).any() {
-            face4(za, ha, at(z, c + 1), hx, at(qx, c), slope_k, friction_k).store_slice(mut qx, c)
+            face4(za, ha, at(z, c + 1), hx, at(qx, c), slope_k, friction_k * (at(rough, c) + at(rough, c + 1))).store_slice(mut qx, c)
         } else {
             zero.store_slice(mut qx, c)
         }
         if c + p.nx < n {
             let hy = at(h, c + p.nx)
             if (ha.max(hy) > dry).any() {
-                face4(za, ha, at(z, c + p.nx), hy, at(qy, c), slope_k, friction_k).store_slice(mut qy, c)
+                face4(za, ha, at(z, c + p.nx), hy, at(qy, c), slope_k, friction_k * (at(rough, c) + at(rough, c + p.nx))).store_slice(mut qy, c)
             } else {
                 zero.store_slice(mut qy, c)
             }
@@ -161,10 +159,10 @@ fn move_water(mut h: [f32], mut qx: [f32], mut qy: [f32], k: [f32], p: Params, d
 }
 
 /// Saca agua de una celda de la orilla. Regresa la lámina que salió.
-fn drain(mut h: [f32], c: u64, p: Params, dt: f32) -> f64 {
+fn drain(mut h: [f32], rough: [f32], c: u64, p: Params, dt: f32) -> f64 {
     let d = h[c]
     if d <= DRY { return 0.0 }
-    let v = (d * d).cbrt() * EDGE_SLOPE.sqrt() / p.manning
+    let v = (d * d).cbrt() * (EDGE_SLOPE / rough[c]).sqrt()
     let gone = std.f32.min(d, d * v * dt / p.dx)
     h[c] = d - gone
     gone.to_f64()
@@ -172,16 +170,16 @@ fn drain(mut h: [f32], c: u64, p: Params, dt: f32) -> f64 {
 
 /// Solo el norte y el este están abiertos: el valle baja hacia allá, y los ríos entran por el
 /// oeste y el sur. Con las cuatro orillas abiertas, el agua de los ríos se saldría al entrar.
-fn edges(mut h: [f32], p: Params, dt: f32) -> f64 {
+fn edges(mut h: [f32], rough: [f32], p: Params, dt: f32) -> f64 {
     let sum: f64 = 0.0
-    for i in 0..p.nx { sum += drain(mut h, i, p, dt) }
-    for j in 1..p.ny { sum += drain(mut h, j * p.nx + p.nx - 1, p, dt) }
+    for i in 0..p.nx { sum += drain(mut h, rough, i, p, dt) }
+    for j in 1..p.ny { sum += drain(mut h, rough, j * p.nx + p.nx - 1, p, dt) }
     sum
 }
 
 /// Avanza `p.seconds`. `sources` trae pares (celda, m³/s).
 pub fn advance(
-    z: [f32], mut h: [f32], mut qx: [f32], mut qy: [f32], mut k: [f32], mut peak: [f32],
+    z: [f32], rough: [f32], mut h: [f32], mut qx: [f32], mut qy: [f32], mut k: [f32], mut peak: [f32],
     sources: [f32], p: Params, open_edges: bool,
 ) -> Stats {
     let n = p.nx * p.ny
@@ -191,9 +189,9 @@ pub fn advance(
     while left > 0.0001 {
         let top = std.f32.max(deepest(h, n), 0.05)
         let dt = std.f32.min(std.f32.min(CFL * p.dx / (G * top).sqrt(), MAX_DT), left)
-        faces(z, h, mut qx, mut qy, p, dt)
+        faces(z, h, rough, mut qx, mut qy, p, dt)
         // Antes de mover el agua: así la orilla ve la misma profundidad que las demás caras.
-        if open_edges { stats.left += edges(mut h, p, dt) * cell }
+        if open_edges { stats.left += edges(mut h, rough, p, dt) * cell }
         limits(h, qx, qy, mut k, p, dt)
         move_water(mut h, mut qx, mut qy, k, p, dt)
         stats.entered += (p.rain * dt).to_f64() * cell * n.to_f64()
@@ -218,15 +216,20 @@ pub fn advance(
     stats
 }
 
-/// Volumen total (m³) y celdas inundadas donde `water` es 0 (o sea, sin contar ríos y lagunas).
-pub fn measure(h: [f32], water: [u8], p: Params) -> (f64, u64) {
+/// Volumen total (m³), celdas inundadas donde `water` es 0 (sin contar ríos y lagunas) y
+/// edificios en celdas inundadas.
+pub fn measure(h: [f32], water: [u8], houses: [f32], p: Params) -> (f64, u64, f64) {
     let sum: f64 = 0.0
     let wet: u64 = 0
+    let hit: f64 = 0.0
     for c in 0..p.nx * p.ny {
         sum += h[c].to_f64()
-        if h[c] >= p.flooded && water[c] == 0 { wet += 1 }
+        if h[c] >= p.flooded {
+            hit += houses[c].to_f64()
+            if water[c] == 0 { wet += 1 }
+        }
     }
-    (sum * (p.dx * p.dx).to_f64(), wet)
+    (sum * (p.dx * p.dx).to_f64(), wet, hit)
 }
 
 /// Sube o baja el terreno a lo largo de un trazo. El agua conserva su volumen.
@@ -255,28 +258,29 @@ pub fn stroke(z0: [f32], mut z: [f32], p: Params, ax: f32, ay: f32, bx: f32, by:
 
 // ── Exports ───────────────────────────────────────────────────────────────────────────────────
 
-/// `p`: [nx, ny, dx, manning, lluvia m/s, segundos, umbral, orillas abiertas].
+/// `p`: [nx, ny, dx, lluvia m/s, segundos, umbral, orillas abiertas].
 fn params(p: [f32]) -> Params {
     Params {
-        nx: p[0].to_u64(), ny: p[1].to_u64(), dx: p[2], manning: p[3],
-        rain: p[4], seconds: p[5], flooded: p[6],
+        nx: p[0].to_u64(), ny: p[1].to_u64(), dx: p[2],
+        rain: p[3], seconds: p[4], flooded: p[5],
     }
 }
 
-/// `out`: [pasos, entró m³, salió m³, volumen m³, celdas inundadas].
+/// `out`: [pasos, entró m³, salió m³, volumen m³, celdas inundadas, edificios con agua].
 @export("crecida_advance")
 pub fn crecida_advance(
-    z: [f32], mut h: [f32], mut qx: [f32], mut qy: [f32], mut k: [f32], mut peak: [f32],
-    water: [u8], sources: [f32], p: [f32], mut out: [f64],
+    z: [f32], rough: [f32], mut h: [f32], mut qx: [f32], mut qy: [f32], mut k: [f32], mut peak: [f32],
+    water: [u8], houses: [f32], sources: [f32], p: [f32], mut out: [f64],
 ) {
     let ps = params(p)
-    let s = advance(z, mut h, mut qx, mut qy, mut k, mut peak, sources, ps, p[7] > 0.5)
-    let (volume, wet) = measure(h, water, ps)
+    let s = advance(z, rough, mut h, mut qx, mut qy, mut k, mut peak, sources, ps, p[6] > 0.5)
+    let (volume, wet, hit) = measure(h, water, houses, ps)
     out[0] = s.steps.to_f64()
     out[1] = s.entered
     out[2] = s.left
     out[3] = volume
     out[4] = wet.to_f64()
+    out[5] = hit
 }
 
 @export("crecida_stroke")
@@ -294,9 +298,10 @@ pub fn root(flag: u32) -> u32 {
         let e: [f32; 20] = [0.0; 20]
         let z: [f32; 20] = [0.0; 20]
         let w: [u8; 20] = [0; 20]
-        let p: [f32; 8] = [4.0, 4.0, 1.0, 0.03, 0.0, 1.0, 0.1, 0.0]
-        let o: [f64; 5] = [0.0; 5]
-        crecida_advance(z, mut a, mut b, mut c, mut d, mut e, w, p[..0], p, mut o)
+        let p: [f32; 7] = [4.0, 4.0, 1.0, 0.0, 1.0, 0.1, 0.0]
+        let r: [f32; 20] = [0.001; 20]
+        let o: [f64; 6] = [0.0; 6]
+        crecida_advance(z, r, mut a, mut b, mut c, mut d, mut e, w, r, p[..0], p, mut o)
         crecida_stroke(z, mut a, p, p)
     }
     flag

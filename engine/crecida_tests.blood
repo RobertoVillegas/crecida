@@ -2,6 +2,7 @@ namespace crecida
 
 struct Grid {
     z: Vec<f32>
+    rough: Vec<f32>
     h: Vec<f32>
     qx: Vec<f32>
     qy: Vec<f32>
@@ -16,22 +17,30 @@ fn zeros(n: u64) -> Vec<f32> {
     v
 }
 
+const N: f32 = 0.035
+
+fn filled(n: u64, x: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(x) }
+    v
+}
+
 fn Grid.new(nx: u64, ny: u64, dx: f32) -> Grid {
     let n = nx * ny + PAD
     Grid {
-        z: zeros(n), h: zeros(n), qx: zeros(n), qy: zeros(n), k: zeros(n), peak: zeros(n),
-        p: Params { nx, ny, dx, manning: 0.035, rain: 0.0, seconds: 60.0, flooded: 0.25 },
+        z: zeros(n), rough: filled(n, N * N), h: zeros(n), qx: zeros(n), qy: zeros(n), k: zeros(n), peak: zeros(n),
+        p: Params { nx, ny, dx, rain: 0.0, seconds: 60.0, flooded: 0.25 },
     }
 }
 
 fn Grid.run(mut g: Grid, sources: [f32], open: bool) -> Stats {
-    advance(g.z, mut g.h, mut g.qx, mut g.qy, mut g.k, mut g.peak, sources, g.p, open)
+    advance(g.z, g.rough, mut g.h, mut g.qx, mut g.qy, mut g.k, mut g.peak, sources, g.p, open)
 }
 
 fn Grid.volume(g: Grid) -> f64 {
     let water: Vec<u8> = []
     for _ in 0..g.p.nx * g.p.ny { water.push(0) }
-    let (v, _) = measure(g.h, water, g.p)
+    let (v, _, _) = measure(g.h, water, g.rough, g.p)
     v
 }
 
@@ -85,7 +94,7 @@ test "en un canal largo llega a la profundidad normal de Manning" {
     let each = unit * 40.0
     g.p.seconds = 200_000.0
     let _ = g.run([201.0, each, 401.0, each, 601.0, each, 801.0, each], true)
-    let normal = (unit * g.p.manning / EDGE_SLOPE.sqrt()).pow(0.6)
+    let normal = (unit * N / EDGE_SLOPE.sqrt()).pow(0.6)
     let got = g.h[3 * 200 + 100]
     assert (got / normal - 1.0).abs() < 0.005
 }
@@ -117,4 +126,19 @@ test "un bordo sube el terreno solo en el trazo" {
     assert g.z[10 * 20 + 9] == 3.0
     assert g.z[5 * 20 + 9] == 0.0
     assert g.z[10 * 20 + 18] == 0.0
+}
+
+test "cuenta los edificios y las celdas con agua, sin los rios" {
+    let g = Grid.new(4, 4, 10.0)
+    g.h[5] = 0.3
+    g.h[6] = 0.3
+    g.h[7] = 0.1
+    let water: Vec<u8> = []
+    let houses = zeros(20)
+    for c: u64 in 0..16 {
+        water.push(if c == 6 { 1 } else { 0 })
+        houses[c] = 2.0
+    }
+    let (_, wet, hit) = measure(g.h, water, houses, g.p)
+    assert wet == 1 && hit == 4.0
 }

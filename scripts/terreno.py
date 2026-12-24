@@ -1,17 +1,19 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy==2.4.*", "pillow==12.*", "pyproj==3.7.*"]
+# dependencies = ["numpy==2.4.*", "pillow==12.*", "pyproj==3.7.*", "shapely==2.1.*", "duckdb==1.5.*"]
 # ///
 """Arma el terreno de Villahermosa para la simulación.
 
     uv run scripts/terreno.py [carpeta-de-descargas]
 
-Baja 20 hojas LiDAR de 5 m del INEGI (160 MB) y los cuerpos de agua de OpenStreetMap,
-recorta 20.48 x 20.48 km y escribe en public/terreno/:
+Baja 20 hojas LiDAR de 5 m del INEGI (160 MB), y agua, calles y edificios de Overture Maps.
+Recorta 20.48 x 20.48 km y escribe en public/terreno/:
 
-    relieve.bin   1024 x 1024 int16 LE, centímetros sobre el nivel del mar, celdas de 20 m
-    agua.bin      1024 x 1024 uint8, 1 donde hay río o laguna permanente
-    terreno.json  georreferencia y fuentes
+    relieve.bin     1024 x 1024 int16 LE, centímetros sobre el nivel del mar, celdas de 20 m
+    agua.bin        1024 x 1024 uint8, 1 donde hay río o laguna permanente
+    edificios.bin   1024 x 1024 uint8, edificios por celda
+    mapa.webp       4096 x 4096, 5 m por pixel: rojo calles, verde edificios, azul agua
+    terreno.json    georreferencia y fuentes
 """
 
 import json
@@ -20,7 +22,9 @@ import sys
 import zipfile
 from pathlib import Path
 
+import duckdb
 import numpy as np
+import shapely
 from PIL import Image, ImageDraw
 from pyproj import Transformer
 
@@ -33,6 +37,15 @@ E15C19C2 E15C19C4 E15D11A1 E15D11A2 E15D11A3 E15D11A4 E15D11B1 E15D11B2 E15D11B3
 
 # UTM 15N, esquina noroeste del recorte.
 WEST, NORTH, SIZE, CELL, SOURCE_CELL = 497_000, 1_999_000, 1024, 20, 5
+MAP_CELL = 5
+# Overture solo conserva las versiones recientes. Si ya no existe, pon la última.
+RELEASE = "2026-12-16.0"
+TO_UTM = Transformer.from_crs(4326, 32615, always_xy=True)
+# Clase de calle: intensidad y grosor en pixeles.
+ROADS = {
+    "motorway": (255, 5), "trunk": (255, 5), "primary": (255, 4), "secondary": (210, 3),
+    "tertiary": (170, 2), "residential": (90, 1), "unclassified": (90, 1),
+}
 
 
 def curl(*args: str) -> bytes:
@@ -84,69 +97,81 @@ def relief() -> tuple[np.ndarray, list[str]]:
     return fill(grid).reshape(SIZE, k, SIZE, k).mean((1, 3)), urls
 
 
-def water() -> tuple[np.ndarray, str]:
-    path = CACHE / "agua.json"
-    to_utm = Transformer.from_crs(4326, 32615, always_xy=True)
-    to_deg = Transformer.from_crs(32615, 4326, always_xy=True)
-    span = SIZE * CELL
-    w, s = to_deg.transform(WEST, NORTH - span)
-    e, n = to_deg.transform(WEST + span, NORTH)
-    if not path.exists():
-        box = f"({s:.4f},{w:.4f},{n:.4f},{e:.4f})"
-        query = (f'[out:json][timeout:90];(way["natural"="water"]{box};relation["natural"="water"]{box};'
-                 f'way["waterway"="riverbank"]{box};);out geom;')
-        path.write_bytes(curl("--data-urlencode", f"data={query}", "https://overpass-api.de/api/interpreter"))
-    data = json.loads(path.read_text())
-    mask = Image.new("L", (SIZE, SIZE))
-    draw = ImageDraw.Draw(mask)
+def layer(name: str, select: str | None, path: str) -> list[tuple]:
+    """Una capa de Overture dentro del recorte. Se guarda en la carpeta de descargas."""
+    file = CACHE / f"{name}-{RELEASE}.parquet"
+    db = duckdb.connect()
+    if not file.exists():
+        print("bajando", name)
+        to_deg = Transformer.from_crs(32615, 4326, always_xy=True)
+        w, s = to_deg.transform(WEST, NORTH - SIZE * CELL)
+        e, n = to_deg.transform(WEST + SIZE * CELL, NORTH)
+        db.execute("install httpfs; load httpfs; install spatial; load spatial; set s3_region='us-west-2'")
+        db.execute(f"""copy (select {f'{select}, ' if select else ''}st_aswkb(geometry) shape
+            from read_parquet('s3://overturemaps-us-west-2/release/{RELEASE}/{path}/*', hive_partitioning=1)
+            where bbox.xmin < {e} and bbox.xmax > {w} and bbox.ymin < {n} and bbox.ymax > {s}) to '{file}'""")
+    return db.execute(f"select * from '{file}'").fetchall()
 
-    def pixels(geometry: list[dict]) -> list[tuple[float, float]]:
-        xs, ys = to_utm.transform([p["lon"] for p in geometry], [p["lat"] for p in geometry])
-        return [((x - WEST) / CELL, (NORTH - y) / CELL) for x, y in zip(xs, ys)]
 
-    def rings(members: list[dict], role: str) -> list[list[dict]]:
-        """Une los tramos de una relación hasta cerrar cada anillo."""
-        parts = [list(m["geometry"]) for m in members if m["type"] == "way" and m["role"] == role]
-        done = []
-        while parts:
-            ring = parts.pop()
-            grew = True
-            while grew and ring[0] != ring[-1]:
-                grew = False
-                for i, part in enumerate(parts):
-                    if part[0] == ring[-1]: ring += part[1:]
-                    elif part[-1] == ring[-1]: ring += part[-2::-1]
-                    else: continue
-                    parts.pop(i)
-                    grew = True
-                    break
-            done.append(ring)
-        return done
+def pixels(shape: bytes, scale: float) -> shapely.Geometry:
+    """De grados a pixeles de la imagen."""
+    def move(points: np.ndarray) -> np.ndarray:
+        x, y = TO_UTM.transform(points[:, 0], points[:, 1])
+        return np.column_stack([(x - WEST) / scale, (NORTH - y) / scale])
+    return shapely.transform(shapely.from_wkb(bytes(shape)), move)
 
-    for item in data["elements"]:
-        if item["type"] == "way":
-            draw.polygon(pixels(item["geometry"]), fill=1)
-        else:
-            for ring in rings(item["members"], "outer"): draw.polygon(pixels(ring), fill=1)
-            for ring in rings(item["members"], "inner"): draw.polygon(pixels(ring), fill=0)
-    return np.array(mask, "u1"), data["osm3s"]["timestamp_osm_base"]
+
+def paint(draw: ImageDraw.ImageDraw, shape: shapely.Geometry, value: int) -> None:
+    for polygon in shapely.get_parts(shape):
+        if polygon.geom_type != "Polygon": continue
+        draw.polygon([tuple(p) for p in polygon.exterior.coords], fill=value)
+        for hole in polygon.interiors: draw.polygon([tuple(p) for p in hole.coords], fill=0)
+
+
+def city() -> tuple[np.ndarray, np.ndarray, Image.Image, int]:
+    side = SIZE * CELL // MAP_CELL
+    water, coarse = Image.new("L", (side, side)), Image.new("L", (SIZE, SIZE))
+    # Las islas se pintan encima del agua que las rodea: primero lo más grande.
+    shapes = sorted((shapely.from_wkb(bytes(r[-1])).area, r[-1]) for r in layer("agua", "subtype", "theme=base/type=water"))
+    for _, shape in reversed(shapes):
+        paint(ImageDraw.Draw(water), pixels(shape, MAP_CELL), 255)
+        paint(ImageDraw.Draw(coarse), pixels(shape, CELL), 1)
+    roads = Image.new("L", (side, side))
+    draw = ImageDraw.Draw(roads)
+    for kind, shape in layer("calles", "class", "theme=transportation/type=segment"):
+        if kind not in ROADS: continue
+        value, width = ROADS[kind]
+        for line in shapely.get_parts(pixels(shape, MAP_CELL)):
+            draw.line([tuple(p) for p in line.coords], fill=value, width=width, joint="curve")
+    houses, count, total = Image.new("L", (side, side)), np.zeros((SIZE, SIZE), "u2"), 0
+    draw = ImageDraw.Draw(houses)
+    for (shape,) in layer("edificios", None, "theme=buildings/type=building"):
+        shape = pixels(shape, MAP_CELL)
+        paint(draw, shape, 255)
+        x, y = (int(v * MAP_CELL // CELL) for v in shape.centroid.coords[0])
+        if 0 <= x < SIZE and 0 <= y < SIZE:
+            count[y, x] += 1
+            total += 1
+    return np.array(coarse, "u1"), np.minimum(count, 255).astype("u1"), Image.merge("RGB", (roads, houses, water)), total
 
 
 def main() -> None:
     CACHE.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     z, urls = relief()
-    mask, osm_date = water()
+    water, houses, picture, total = city()
     (OUT / "relieve.bin").write_bytes(np.round(z * 100).astype("<i2").tobytes())
-    (OUT / "agua.bin").write_bytes(mask.tobytes())
+    (OUT / "agua.bin").write_bytes(water.tobytes())
+    (OUT / "edificios.bin").write_bytes(houses.tobytes())
+    picture.save(OUT / "mapa.webp", lossless=True, method=6)
     (OUT / "terreno.json").write_text(json.dumps({
-        "lugar": "Villahermosa, Tabasco", "lado": SIZE, "celda_m": CELL,
+        "lugar": "Villahermosa, Tabasco", "lado": SIZE, "celda_m": CELL, "edificios": total,
         "crs": "EPSG:32615", "oeste": WEST, "norte": NORTH,
         "relieve": {"fuente": "INEGI, Modelo Digital de Elevación de Alta Resolución LiDAR, tipo terreno, 5 m",
                     "vuelo": 2007, "hojas": urls},
-        "agua": {"fuente": "© colaboradores de OpenStreetMap, ODbL", "fecha": osm_date},
+        "mapa": {"fuente": "© colaboradores de OpenStreetMap y Overture Maps Foundation, ODbL", "version": RELEASE},
     }, ensure_ascii=False, indent=2) + "\n")
-    print(f"relieve {z.min():.2f} a {z.max():.2f} m, agua {mask.mean():.1%} del mapa")
+    print(f"relieve {z.min():.2f} a {z.max():.2f} m, agua {water.mean():.1%} del mapa, {total:,} edificios")
 
 
 main()

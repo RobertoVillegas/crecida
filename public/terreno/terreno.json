@@ -2,6 +2,7 @@
   "lugar": "Villahermosa, Tabasco",
   "lado": 1024,
   "celda_m": 20,
+  "edificios": 217573,
   "crs": "EPSG:32615",
   "oeste": 497000,
   "norte": 1999000,
@@ -31,8 +32,8 @@
       "https://www.inegi.org.mx/contenidos/productos/prod_serv/contenidos/espanol/bvinegi/productos/geografia/imagen_cartografica/1_10_000/lidar/Terreno_ASCII/702825872526_as.zip"
     ]
   },
-  "agua": {
-    "fuente": "© colaboradores de OpenStreetMap, ODbL",
-    "fecha": "2026-12-24T02:37:56Z"
+  "mapa": {
+    "fuente": "© colaboradores de OpenStreetMap y Overture Maps Foundation, ODbL",
+    "version": "2026-12-16.0"
   }
 }
