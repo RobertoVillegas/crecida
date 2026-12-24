@@ -1,0 +1,120 @@
+namespace crecida
+
+struct Grid {
+    z: Vec<f32>
+    h: Vec<f32>
+    qx: Vec<f32>
+    qy: Vec<f32>
+    k: Vec<f32>
+    peak: Vec<f32>
+    p: Params
+}
+
+fn zeros(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+fn Grid.new(nx: u64, ny: u64, dx: f32) -> Grid {
+    let n = nx * ny + PAD
+    Grid {
+        z: zeros(n), h: zeros(n), qx: zeros(n), qy: zeros(n), k: zeros(n), peak: zeros(n),
+        p: Params { nx, ny, dx, manning: 0.035, rain: 0.0, seconds: 60.0, flooded: 0.25 },
+    }
+}
+
+fn Grid.run(mut g: Grid, sources: [f32], open: bool) -> Stats {
+    advance(g.z, mut g.h, mut g.qx, mut g.qy, mut g.k, mut g.peak, sources, g.p, open)
+}
+
+fn Grid.volume(g: Grid) -> f64 {
+    let water: Vec<u8> = []
+    for _ in 0..g.p.nx * g.p.ny { water.push(0) }
+    let (v, _) = measure(g.h, water, g.p)
+    v
+}
+
+fn near(a: f64, b: f64, tol: f64) -> bool { (a - b).abs() <= tol }
+
+test "la raiz cubica rapida se queda dentro del 2 por ciento" {
+    let worst: f32 = 0.0
+    let x: f32 = 0.01
+    while x < 20.0 {
+        worst = std.f32.max(worst, (cbrt4(splat(x)).lane(0) / x.cbrt() - 1.0).abs())
+        x = x * 1.1
+    }
+    assert worst > 0.0 && worst < 0.02
+}
+
+test "un lago en reposo no se mueve" {
+    let g = Grid.new(32, 24, 40.0)
+    for c: u64 in 0..32 * 24 {
+        g.z[c] = (c * 7919 % 13).to_f32() * 0.25
+        g.h[c] = 5.0 - g.z[c]
+    }
+    g.p.seconds = 3600.0
+    let _ = g.run([], false)
+    for c: u64 in 0..32 * 24 { assert (g.z[c] + g.h[c] - 5.0).abs() < 0.001 }
+}
+
+test "ni inventa ni pierde agua, y nunca queda negativa" (seed: u64, mut random: std.Tape) {
+    let g = Grid.new(8, 6, 20.0)
+    for c: u64 in 0..8 * 6 {
+        g.z[c] = random.pick(400).to_f32() * 0.02
+        if random.pick(3) == 0 { g.h[c] = random.pick(500).to_f32() * 0.01 }
+    }
+    g.p.rain = random.pick(100).to_f32() / 3_600_000.0
+    g.p.seconds = 5.0 + random.pick(40).to_f32()
+    let before = g.volume()
+    let open = random.pick(2) == 0
+    let s = g.run([20.0, random.pick(200).to_f32()], open)
+    let expected = before + s.entered - s.left
+    assert near(g.volume(), expected, 0.5 + expected * 0.0005)
+    for c: u64 in 0..8 * 6 { assert g.h[c] >= 0.0 }
+}
+
+test "en un canal largo llega a la profundidad normal de Manning" {
+    // 4 renglones de canal, cerrado menos al este, con la pendiente de salida por la orilla.
+    let g = Grid.new(200, 6, 40.0)
+    for c: u64 in 0..1200 {
+        let wall: f32 = if c < 200 || c >= 1000 || c % 200 == 0 { 50.0 } else { 0.0 }
+        g.z[c] = (200 - c % 200).to_f32() * 40.0 * EDGE_SLOPE + wall
+    }
+    let unit: f32 = 2.0 // m²/s
+    let each = unit * 40.0
+    g.p.seconds = 200_000.0
+    let _ = g.run([201.0, each, 401.0, each, 601.0, each, 801.0, each], true)
+    let normal = (unit * g.p.manning / EDGE_SLOPE.sqrt()).pow(0.6)
+    let got = g.h[3 * 200 + 100]
+    assert (got / normal - 1.0).abs() < 0.005
+}
+
+test "girar el terreno 90 grados gira el resultado" {
+    let a = Grid.new(24, 24, 30.0)
+    let b = Grid.new(24, 24, 30.0)
+    for j in 0..24 {
+        for i in 0..24 {
+            let z = ((i * 31 + j * 17) % 11).to_f32() * 0.3
+            let h: f32 = if i > 8 && i < 14 && j > 3 && j < 9 { 3.0 } else { 0.0 }
+            a.z[j * 24 + i] = z
+            a.h[j * 24 + i] = h
+            b.z[i * 24 + j] = z
+            b.h[i * 24 + j] = h
+        }
+    }
+    let _ = a.run([], false)
+    let _ = b.run([], false)
+    for j in 0..24 {
+        for i in 0..24 { assert (a.h[j * 24 + i] - b.h[i * 24 + j]).abs() < 0.0001 }
+    }
+}
+
+test "un bordo sube el terreno solo en el trazo" {
+    let g = Grid.new(20, 20, 10.0)
+    let z0 = g.z.clone()
+    stroke(z0, mut g.z, g.p, 4.0, 10.0, 15.0, 10.0, 1.2, 3.0)
+    assert g.z[10 * 20 + 9] == 3.0
+    assert g.z[5 * 20 + 9] == 0.0
+    assert g.z[10 * 20 + 18] == 0.0
+}

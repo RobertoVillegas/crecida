@@ -1,0 +1,8 @@
+Package {
+    name: "crecida"
+    version: "0.1.0"
+    entry: "crecida.root"
+    toolchain: "0.0.21"
+    caps: []
+    ffi: Ffi { symbols: ["crecida_*"] }
+}
