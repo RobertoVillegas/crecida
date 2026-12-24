@@ -26,7 +26,7 @@ Por cada paso: profundidad en cada celda, superficie inundada, edificios con agu
 
 El escenario de 10 años da un máximo de **203 km² y 52,954 edificios** con más de 25 cm de agua.
 
-**Ese resultado me parece exagerado:** es casi la mitad del mapa para una crecida que no es rara. Posibles causas:
+**Ese resultado parece exagerado:** es casi la mitad del mapa para una crecida que no es rara. Posibles causas:
 
 - Los caudales se estimaron a partir de la lluvia, y sus autores aclaran que no pudieron validarlos con datos históricos.
 - Los picos de los cuatro ríos se simulan en una misma crecida.
@@ -42,7 +42,7 @@ Una cosa es resolver bien las ecuaciones y otra acertar en Villahermosa. Lo prim
 | Conservación del agua en 111 h simuladas | Falta o sobra menos de 0.0001 % |
 | Profundidad normal de Manning, que tiene solución exacta | Dentro del 0.5 % |
 | Un lago en reposo | No se mueve |
-| Contra otra versión en TypeScript, 12 h | Difieren menos de 1 mm |
+| Contra otra versión en TypeScript, 12 h con rugosidad pareja | Difieren menos de 1 mm |
 
 ## Comparativa de velocidad
 
